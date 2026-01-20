@@ -23,6 +23,19 @@ LLAMA3_TEMPLATE = """<|begin_of_text|><|start_header_id|>user<|end_header_id|>
 </answer><|eot_id|>
 """
 
+PLAIN_TEMPLATE = """You are a reasoning assistant.
+Always respond with <thinking>...</thinking> followed by <answer>...</answer>.
+
+Question: {question}
+
+<thinking>
+{reasoning}
+</thinking>
+<answer>
+{answer}
+</answer>
+"""
+
 
 QUESTION_KEYS = ("question", "instruction", "input", "prompt")
 REASONING_KEYS = ("reasoning", "rationale", "cot", "steps", "chain_of_thought")
@@ -31,7 +44,11 @@ ANSWER_KEYS = ("final_answer", "answer", "output", "response")
 
 @dataclass
 class CoTFormatter:
-    """Format raw samples into the Llama 3 chat template with thinking/answer tags."""
+    """Format raw samples into a training 'text' field with thinking/answer tags.
+
+    The default template is `LLAMA3_TEMPLATE`, but non-Llama models (e.g. TinyLlama) may
+    benefit from `PLAIN_TEMPLATE` to avoid introducing special tokens they weren't trained on.
+    """
 
     template: str = LLAMA3_TEMPLATE
 

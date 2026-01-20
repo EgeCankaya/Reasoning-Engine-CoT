@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -11,11 +12,58 @@ from reasoning_engine_cot.inference import ModelLoader, ReasoningGenerator
 from reasoning_engine_cot.langchain.llm import ReasoningLLM
 
 
+def _looks_like_adapter_dir(path: Path) -> bool:
+    # PEFT adapters commonly contain adapter_config.json + weights.
+    if not path.is_dir():
+        return False
+    if (path / "adapter_config.json").exists():
+        return True
+    if (path / "adapter_model.safetensors").exists():
+        return True
+    if (path / "adapter_model.bin").exists():
+        return True
+    return False
+
+
+def _read_adapter_base_model(adapter_dir: Path) -> str | None:
+    """Return the base model name/path the adapter was trained against (if available)."""
+    try:
+        cfg_path = adapter_dir / "adapter_config.json"
+        if not cfg_path.exists():
+            return None
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        base = str(data.get("base_model_name_or_path") or "").strip()
+        return base or None
+    except Exception:
+        return None
+
+
+def _list_riddle_adapters(models_dir: Path) -> list[Path]:
+    if not models_dir.exists():
+        return []
+    out: list[Path] = []
+    for p in models_dir.iterdir():
+        if p.is_dir() and p.name.lower().startswith("riddle_adapters_") and _looks_like_adapter_dir(p):
+            out.append(p)
+    # Newest first by mtime.
+    out.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+    return out
+
+
+def _infer_prompt_mode_from_adapter_name(adapter_dir: Path) -> str:
+    name = adapter_dir.name.lower()
+    if "cot" in name:
+        return "cot"
+    if "answer" in name:
+        return "answer_only"
+    # Default: most stable for TinyLlama
+    return "answer_only"
+
+
 @st.cache_resource(show_spinner=True)
-def get_generator(use_adapters: bool, model_name: str) -> ReasoningGenerator:
-    adapter_path = "models/adapters" if use_adapters else None
+def get_generator(model_name: str, adapter_path: str | None, prompt_mode: str) -> ReasoningGenerator:
     loader = ModelLoader(model_name=model_name, adapter_path=adapter_path)
-    return ReasoningGenerator(loader=loader)
+    return ReasoningGenerator(loader=loader, prompt_mode=prompt_mode)  # type: ignore[arg-type]
 
 
 def _result_key(model_label: str, prompt_text: str) -> str:
@@ -40,6 +88,39 @@ def render() -> None:
     use_history = st.sidebar.checkbox("Retain chat history", value=False)
     compare_mode = st.sidebar.checkbox("Compare Base vs CoT", value=True)
     use_adapters = model_choice == "CoT Fine-Tuned"
+    stream_output = st.sidebar.checkbox("Stream output (experimental)", value=False)
+
+    # Adapter selection: prefer the newest riddle adapter under models/.
+    models_dir = Path("models")
+    riddle_adapters = _list_riddle_adapters(models_dir)
+    env_adapter = os.getenv("ADAPTER_PATH")
+    default_adapter: Path | None = None
+    if env_adapter:
+        cand = Path(env_adapter)
+        default_adapter = cand if _looks_like_adapter_dir(cand) else None
+    if default_adapter is None and riddle_adapters:
+        default_adapter = riddle_adapters[0]
+    if default_adapter is None and _looks_like_adapter_dir(Path("models/adapters")):
+        default_adapter = Path("models/adapters")
+
+    adapter_choices = ["(auto: latest riddle adapter)"]
+    adapter_map: dict[str, Path] = {}
+    for p in riddle_adapters:
+        adapter_choices.append(p.name)
+        adapter_map[p.name] = p
+
+    selected_label = st.sidebar.selectbox("Riddle adapter", options=adapter_choices, index=0)
+    if selected_label == "(auto: latest riddle adapter)":
+        selected_adapter = default_adapter
+    else:
+        selected_adapter = adapter_map.get(selected_label)
+
+    prompt_mode = _infer_prompt_mode_from_adapter_name(selected_adapter) if selected_adapter else "answer_only"
+    adapter_base_model = _read_adapter_base_model(selected_adapter) if selected_adapter else None
+    st.sidebar.write(f"Adapter: `{str(selected_adapter) if selected_adapter else '(none)'}`")
+    st.sidebar.write(f"Prompt mode: `{prompt_mode}`")
+    if adapter_base_model:
+        st.sidebar.write(f"Adapter base: `{adapter_base_model}`")
     prompt = st.text_area(
         "Your question",
         height=120,
@@ -54,17 +135,16 @@ def render() -> None:
         # Map: "<Model Label>::<Prompt>" -> {"thinking": str|None, "answer": str|None, "raw": str|None}
         st.session_state.results = {}
 
-    if use_adapters and not Path("models/adapters").exists():
+    if use_adapters and not selected_adapter:
         st.warning(
-            "No adapters found in `models/adapters`. "
-            "Train adapters (e.g., `python -m reasoning_engine_cot.training.fine_tune "
-            "--dataset_name isaiahbjork/chain-of-thought`) or switch to Base."
+            "No riddle adapters found under `models/riddle_adapters_*` (or via ADAPTER_PATH). "
+            "Train adapters, then restart the UI (or click 'Clear cached model')."
         )
 
     def _run_once(model_label: str, adapters: bool, prompt_text: str) -> None:
-        if adapters and not Path("models/adapters").exists():
+        if adapters and not selected_adapter:
             st.error(
-                "No adapters found in `models/adapters`. Train or place LoRA weights there, or switch to Base Model."
+                "No riddle adapters found. Train adapters under `models/` or set ADAPTER_PATH, or switch to Base Model."
             )
             return
 
@@ -91,16 +171,44 @@ def render() -> None:
                 "raw": output,
             }
         else:
-            generator = get_generator(use_adapters=adapters, model_name=base_model)
+            adapter_path = str(selected_adapter) if adapters and selected_adapter else None
+            # Prefer loading the base model that the adapter was trained against.
+            # If the user has MODEL_NAME pointing to a different base (e.g. models/base for a different model),
+            # applying the adapter will fail.
+            preferred_base = adapter_base_model if adapters and adapter_base_model else base_model
+            try:
+                generator = get_generator(model_name=preferred_base, adapter_path=adapter_path, prompt_mode=prompt_mode)
+            except RuntimeError as exc:
+                # If we tried the UI base model and it failed, retry using the adapter's recorded base model.
+                # (Streamlit does not cache exceptions from cache_resource, so retry is safe.)
+                msg = str(exc)
+                if (
+                    adapters
+                    and adapter_base_model
+                    and preferred_base != adapter_base_model
+                    and "Failed to load adapters" in msg
+                ):
+                    generator = get_generator(
+                        model_name=adapter_base_model, adapter_path=adapter_path, prompt_mode=prompt_mode
+                    )
+                else:
+                    raise
             final_answer = None
             final_thinking = None
             raw_buffer = ""
-            for chunk in generator.stream_with_parsing(full_prompt):
-                if chunk["type"] == "thinking":
-                    final_thinking = chunk["content"]
-                if chunk["type"] == "answer":
-                    final_answer = chunk["content"]
-            # Best effort raw: we don't have access to internal buffer here; store the parsed answer/thinking.
+
+            if stream_output:
+                for chunk in generator.stream_with_parsing(full_prompt):
+                    if chunk["type"] == "thinking":
+                        final_thinking = chunk["content"]
+                    if chunk["type"] == "answer":
+                        final_answer = chunk["content"]
+            else:
+                raw_buffer = str(generator.generate(full_prompt, stream=False))
+                parsed = generator.parse_response(raw_buffer)
+                final_thinking = parsed.get("thinking")
+                final_answer = parsed.get("answer")
+
             st.session_state.results[_result_key(model_label, prompt_text)] = {
                 "thinking": final_thinking,
                 "answer": final_answer,

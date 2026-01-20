@@ -1,0 +1,4 @@
+# Riddle and dataset artifacts
+*.jsonl
+.batch_progress.json
+batch_*.xml

@@ -1,4 +1,4 @@
-﻿"""Model loading utilities with optional LoRA adapters."""
+"""Model loading utilities with optional LoRA adapters."""
 
 from __future__ import annotations
 
@@ -31,21 +31,10 @@ def _load_cached(model_name: str, adapter_path: str | None, max_seq_length: int,
     if not base_path:
         raise RuntimeError("MODEL_NAME is empty; set MODEL_NAME to your base model path or HF repo.")
 
-    # Load base model first (prefer Unsloth, but fall back if it can't be imported).
+    # Load base model first (prefer Unsloth on non-Windows, but fall back on Windows).
     model: Any
     tokenizer: Any
-    try:
-        from unsloth import FastLanguageModel  # type: ignore
-
-        model, tokenizer = FastLanguageModel.from_pretrained(
-            base_path,
-            max_seq_length=max_seq_length,
-            load_in_4bit=load_in_4bit,
-        )
-    except ModuleNotFoundError as exc:
-        # Most common on Windows: "No module named 'bitsandbytes'" triggered by importing Unsloth.
-        if exc.name not in {"bitsandbytes", "unsloth"}:  # pragma: no cover
-            raise
+    if sys.platform == "win32":
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         import torch
@@ -57,19 +46,44 @@ def _load_cached(model_name: str, adapter_path: str | None, max_seq_length: int,
             torch_dtype=dtype,
             device_map="auto",
         )
-    except Exception as exc:  # pragma: no cover - runtime guard
-        # Common root cause on Windows: torch can't see CUDA in the Streamlit process.
+    else:
         try:
+            from unsloth import FastLanguageModel  # type: ignore
+
+            model, tokenizer = FastLanguageModel.from_pretrained(
+                base_path,
+                max_seq_length=max_seq_length,
+                load_in_4bit=load_in_4bit,
+            )
+        except ModuleNotFoundError as exc:
+            if exc.name not in {"bitsandbytes", "unsloth"}:  # pragma: no cover
+                raise
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
             import torch
 
-            cuda_info = f"torch={torch.__version__}, cuda_available={torch.cuda.is_available()}, device_count={torch.cuda.device_count()}"
-        except Exception as torch_exc:  # pragma: no cover
-            cuda_info = f"torch import failed: {torch_exc}"
-        raise RuntimeError(
-            f"Failed to load base model '{base_path}'. ({cuda_info})\n"
-            "Set MODEL_NAME to a valid local path (e.g., models/base) or an HF repo you can access.\n"
-            f"Underlying error: {type(exc).__name__}: {exc}"
-        ) from exc
+            dtype = torch.float16 if torch.cuda.is_available() else torch.float32
+            tokenizer = AutoTokenizer.from_pretrained(base_path, use_fast=True)
+            model = AutoModelForCausalLM.from_pretrained(
+                base_path,
+                torch_dtype=dtype,
+                device_map="auto",
+            )
+        except Exception as exc:  # pragma: no cover - runtime guard
+            try:
+                import torch
+
+                cuda_info = (
+                    f"torch={torch.__version__}, cuda_available={torch.cuda.is_available()}, "
+                    f"device_count={torch.cuda.device_count()}"
+                )
+            except Exception as torch_exc:  # pragma: no cover
+                cuda_info = f"torch import failed: {torch_exc}"
+            raise RuntimeError(
+                f"Failed to load base model '{base_path}'. ({cuda_info})\n"
+                "Set MODEL_NAME to a valid local path (e.g., models/base) or an HF repo you can access.\n"
+                f"Underlying error: {type(exc).__name__}: {exc}"
+            ) from exc
 
     # If no adapters, return base.
     if not adapter_path:

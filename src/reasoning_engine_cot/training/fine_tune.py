@@ -151,7 +151,7 @@ class QLoRATrainer:
             callbacks.append(EarlyStoppingCallback(early_stopping_patience=patience))
         return callbacks
 
-    def train(self, dataset: Dataset | DatasetDict) -> None:
+    def train(self, dataset: Dataset | DatasetDict, sft_mode: str = "answer_only") -> None:
         if self.model is None or self.tokenizer is None:
             raise RuntimeError("Model not initialized. Call setup_model() first.")
 
@@ -168,8 +168,49 @@ class QLoRATrainer:
         train_split, eval_split = self._prepare_datasets(dataset)
 
         # TRL>=0.24 expects prompt/completion columns during tokenization.
+        def _split_prompt_completion(text: str) -> tuple[str, str]:
+            marker = "<thinking>\n"
+            if marker in text:
+                idx = text.index(marker) + len(marker)
+                return text[:idx], text[idx:]
+            marker_crlf = "<thinking>\r\n"
+            if marker_crlf in text:
+                idx = text.index(marker_crlf) + len(marker_crlf)
+                return text[:idx], text[idx:]
+            return "", text
+
         def _to_prompt_completion(ex: dict[str, Any]) -> dict[str, str]:
-            return {"prompt": "", "completion": str(ex.get("text", ""))}
+            mode = str(sft_mode or "answer_only").lower().strip()
+            question = str(ex.get("question", "")).strip()
+            reasoning = str(ex.get("reasoning", "")).strip()
+            answer = str(ex.get("answer", "")).strip()
+
+            if mode in {"answer_only", "cot"} and question and answer:
+                if mode == "cot" and reasoning:
+                    prompt = (
+                        "You are a reasoning assistant.\n"
+                        "Return your reasoning inside <thinking>...</thinking> and your final answer inside "
+                        "<answer>...</answer>.\n\n"
+                        f"Question: {question}\n\n"
+                        "<thinking>\n"
+                    )
+                    completion = f"{reasoning}\n</thinking>\n<answer>\n{answer}\n</answer>"
+                    return {"prompt": prompt, "completion": completion}
+
+                # Default: answer-only supervision (more reliable if reasoning is low quality).
+                prompt = (
+                    "You are a reasoning assistant.\n"
+                    "Answer the question and put the final answer inside <answer>...</answer>.\n\n"
+                    f"Question: {question}\n\n"
+                    "<answer>\n"
+                )
+                completion = f"{answer}\n</answer>"
+                return {"prompt": prompt, "completion": completion}
+
+            # Fallback: use full formatted text if available.
+            text = str(ex.get("text", ""))
+            prompt, completion = _split_prompt_completion(text)
+            return {"prompt": prompt, "completion": completion}
 
         train_split = train_split.map(_to_prompt_completion)
         if eval_split is not None:
@@ -218,6 +259,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset_name", type=str, default=None, help="HF dataset to download.")
     parser.add_argument("--merge_output", type=str, default=None, help="Optional path to save merged base+adapters.")
     parser.add_argument(
+        "--sft-mode",
+        type=str,
+        default="answer_only",
+        choices=["answer_only", "cot", "from_text"],
+        help="Training format. 'answer_only' is most stable; 'cot' trains <thinking>+<answer>; "
+        "'from_text' uses formatted 'text' column split at <thinking>.",
+    )
+    parser.add_argument(
         "--add_instruction_prefix",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -241,10 +290,16 @@ def main() -> None:
         raise ValueError("A dataset_name must be provided to run training.")
 
     from reasoning_engine_cot.data import CoTFormatter, DatasetDownloader
+    from reasoning_engine_cot.data.formatter import LLAMA3_TEMPLATE, PLAIN_TEMPLATE
 
     downloader = DatasetDownloader()
     dataset = downloader.download(args.dataset_name)
-    dataset = CoTFormatter().format_dataset(dataset)
+
+    # Only build a formatted "text" column when the user explicitly wants text-based training.
+    if args.sft_mode == "from_text":
+        model_name = str(trainer.settings.model_name or "").lower()
+        template = PLAIN_TEMPLATE if "tinyllama" in model_name else LLAMA3_TEMPLATE
+        dataset = CoTFormatter(template=template).format_dataset(dataset)
 
     if args.add_instruction_prefix:
         prefix = (
@@ -252,12 +307,15 @@ def main() -> None:
             "<answer>...</answer>. Stay concise and keep the final answer inside <answer>."
         )
 
-        def _add_prefix(example: dict[str, Any]) -> dict[str, Any]:
-            return {"text": f"{prefix}\n\n{example['text']}"}
+        # In from_text mode, prefix the formatted text. In prompt/completion modes, the prompt
+        # already contains instructions and we keep the data cleaner.
+        if args.sft_mode == "from_text":
+            def _add_prefix(example: dict[str, Any]) -> dict[str, Any]:
+                return {"text": f"{prefix}\n\n{example['text']}"}
 
-        dataset = dataset.map(_add_prefix)
+            dataset = dataset.map(_add_prefix)
 
-    trainer.train(dataset)
+    trainer.train(dataset, sft_mode=args.sft_mode)
     trainer.save_adapters(trainer.settings.output_dir)
 
     if args.merge_output:

@@ -58,11 +58,19 @@ MARKER_WORD_RE = re.compile(r"(?is)\b(?:" + "|".join(_spaced_word_pattern(w) for
 class ReasoningGenerator:
     """Generate model outputs and parse thinking/answer segments."""
 
-    def __init__(self, loader: ModelLoader, max_new_tokens: int = 512, temperature: float = 0.3, top_p: float = 0.9):
+    def __init__(
+        self,
+        loader: ModelLoader,
+        max_new_tokens: int = 512,
+        temperature: float = 0.3,
+        top_p: float = 0.9,
+        prompt_mode: Literal["auto", "answer_only", "cot"] = "auto",
+    ):
         self.loader = loader
         self.max_new_tokens = max_new_tokens
         self.temperature = temperature
         self.top_p = top_p
+        self.prompt_mode = prompt_mode
         self.model, self.tokenizer = loader.load()
         # Unsloth returns HF model/tokenizer objects; keep them as `Any` to avoid requiring stubs.
         self.model = cast(Any, self.model)
@@ -70,6 +78,12 @@ class ReasoningGenerator:
 
     @staticmethod
     def parse_response(text: str) -> dict[str, str | None]:
+        # Prefer best-effort extraction that also works when prompts include "<thinking>"
+        # and the generated completion only contains the closing tags.
+        thinking, answer = ReasoningGenerator._extract_partial_sections(text)
+        if thinking is not None or answer is not None:
+            return {"thinking": thinking, "answer": answer}
+
         thinking_match = THINKING_RE.search(text)
         answer_match = ANSWER_RE.search(text)
         return {
@@ -83,6 +97,29 @@ class ReasoningGenerator:
             "Return your reasoning inside <thinking>...</thinking> and your final answer inside <answer>...</answer>.\n"
             "Do not output any other tags, IDs, or metadata."
         )
+
+        # TinyLlama is commonly used without a reliable chat template and was trained (in this repo)
+        # with a plain text format. For best results, prompt using the same skeleton and start inside
+        # the <thinking> block so the model is encouraged to emit the tags.
+        model_name = str(getattr(self.loader, "model_name", "") or "").lower()
+        if "tinyllama" in model_name:
+            mode = self.prompt_mode
+            if mode == "auto":
+                # Default to answer-only for TinyLlama (most reliable on Windows and for small models).
+                mode = "answer_only"
+            if mode == "cot":
+                return (
+                    "You are a reasoning assistant.\n"
+                    "Return your reasoning inside <thinking>...</thinking> and your final answer inside <answer>...</answer>.\n\n"
+                    f"Question: {question.strip()}\n\n"
+                    "<thinking>\n"
+                )
+            return (
+                "You are a reasoning assistant.\n"
+                "Answer the question and put the final answer inside <answer>...</answer>.\n\n"
+                f"Question: {question.strip()}\n\n"
+                "<answer>\n"
+            )
 
         # Prefer tokenizer chat templates when available (Qwen / Llama / etc).
         # Hard-coding <|start_header_id|> tokens breaks non-Llama models and can cause junk outputs.
@@ -108,14 +145,19 @@ class ReasoningGenerator:
         thinking: str | None = None
         answer: str | None = None
 
-        # Heuristic: many datasets/models emit a <thinking> block and then plain answer text
-        # without wrapping it in <answer>. If we see </thinking> but no <answer>, treat the
-        # remainder as the answer. Also handle the case where </thinking> appears without
-        # a clean opening <thinking>.
-        if "<answer>" not in text and "</thinking>" in text:
+        # If a completion starts inside <answer> (because the prompt included the opening tag),
+        # the generated text may only contain </answer>; extract answer anyway.
+        if "</answer>" in text and "<answer>" not in text:
+            answer = text.split("</answer>", 1)[0]
+
+        # If a completion starts inside <thinking> (because the prompt included the opening tag),
+        # the generated text may only contain </thinking> and <answer>...; extract thinking anyway.
+        if "</thinking>" in text:
             before_close, after_close = text.split("</thinking>", 1)
-            answer = after_close
             thinking = before_close.split("<thinking>", 1)[1] if "<thinking>" in before_close else before_close
+            # If there's no explicit <answer>, treat whatever remains as answer text.
+            if "<answer>" not in text:
+                answer = after_close
 
         if "<thinking>" in text:
             after = text.split("<thinking>", 1)[1]
@@ -230,14 +272,39 @@ class ReasoningGenerator:
         # Decode only the generated completion (not the prompt) to avoid leaking chat-template
         # role labels like "system/user/assistant" into parsing.
         text = str(self.tokenizer.decode(outputs[0][prompt_length:], skip_special_tokens=True))
+        # Truncate at the first explicit closing tag to avoid the model "starting a new problem"
+        # within the same completion.
+        for stop in ("</answer>", "</thinking>"):
+            if stop in text:
+                text = text.split(stop, 1)[0] + stop
+                break
         if not stream:
             return text
         return self._stream_tokens(outputs, prompt_length)
 
     def _stream_tokens(self, outputs: Any, prompt_length: int) -> Generator[str, None, None]:
-        """Yield generated tokens after the prompt (naive streaming)."""
-        for token_id in outputs[0][prompt_length:]:
-            yield str(self.tokenizer.decode(token_id, skip_special_tokens=True))
+        """Yield generated text deltas after the prompt.
+
+        NOTE: Decoding token-by-token breaks whitespace for SentencePiece-based tokenizers
+        (common for Llama/TinyLlama). We therefore decode the accumulated token ids and
+        emit only the incremental delta each step.
+        """
+        token_ids = outputs[0][prompt_length:]
+        prev_text = ""
+        acc: list[int] = []
+        for tid in token_ids:
+            acc.append(int(tid))
+            full = str(self.tokenizer.decode(acc, skip_special_tokens=True))
+            if not full:
+                continue
+            if full.startswith(prev_text):
+                delta = full[len(prev_text) :]
+            else:
+                # Fallback (should be rare): emit full text.
+                delta = full
+            prev_text = full
+            if delta:
+                yield delta
 
     class StreamChunk(TypedDict):
         type: Literal["thinking", "answer"]

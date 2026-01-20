@@ -1,0 +1,10 @@
+Example input:
+1. Riddle: "What has to be broken before you can use it?"
+   Answer: "egg"
+
+Example output:
+1.
+<thinking>
+The key phrase is "broken before you can use it," which flips the usual idea that breaking ruins something. A literal "tool" interpretation fails because most tools work intact. This points to an item whose intended use begins by cracking it. An egg must be broken (its shell cracked) to cook or eat what's inside. So "broken" is not damage here—it's the necessary first step.
+</thinking>
+<answer>egg</answer>
